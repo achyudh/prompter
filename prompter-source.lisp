@@ -590,40 +590,41 @@ If you are looking for a source that just returns its plain suggestions, use `so
 (export-always 'ensure-suggestions-list)
 (defgeneric ensure-suggestions-list (source elements)
   (:method ((source source) elements)
-    (lparallel:pmapcar
-     (lambda (suggestion-value)
-       (if (suggestion-p suggestion-value)
-           suggestion-value
-           (funcall (suggestion-maker source)
+    (let ((fn (lambda (suggestion-value)
+                (if (suggestion-p suggestion-value)
                     suggestion-value
-                    source)))
-     (uiop:ensure-list elements)))
+                    (funcall (suggestion-maker source)
+                             suggestion-value
+                             source))))
+          (items (uiop:ensure-list elements)))
+      (if lparallel:*kernel*
+          (lparallel:task-handler-bind ((error #'lparallel:invoke-transfer-error))
+            (lparallel:pmapcar fn items))
+          (mapcar fn items))))
   (:documentation "Return ELEMENTS as a list of suggestions for use in SOURCE."))
 
 (defmethod initialize-instance :after ((source source) &key)
   "See the `constructor' documentation of `source'."
-  (let ((wait-channel (make-channel)))
+  (let ((wait-channel (make-channel))
+        (signaled-p nil))
     (run-thread "Prompter source init thread"
-      (bt:acquire-lock (initial-suggestions-lock source))
-      ;; `initial-suggestions' initialization must be done before first input can be processed.
-      (etypecase (constructor source)
-        (list
-         (setf (slot-value source 'initial-suggestions)
-               (constructor source)))
-        (function
-         ;; Run constructor asynchronously.
-         (lparallel.queue:push-queue t wait-channel)
-         (setf (slot-value source 'initial-suggestions)
-               (funcall (constructor source) source))))
-      (setf (slot-value source 'initial-suggestions)
-            (ensure-suggestions-list source (initial-suggestions source)))
-      ;; TODO: Setting `suggestions' is not needed?
-      (setf (slot-value source 'suggestions) (initial-suggestions source))
-      (bt:release-lock (initial-suggestions-lock source))
-      (when (listp (constructor source))
-        ;; Initial suggestions are set synchronously in this case.
-        (lparallel.queue:push-queue t wait-channel)))
-    ;; Wait until above thread has acquired the `initial-suggestions-lock'.
+      (unwind-protect
+           (bt:with-lock-held ((initial-suggestions-lock source))
+             (etypecase (constructor source)
+               (list
+                (setf (slot-value source 'initial-suggestions)
+                      (constructor source)))
+               (function
+                (setf signaled-p t)
+                (lparallel.queue:push-queue t wait-channel)
+                (setf (slot-value source 'initial-suggestions)
+                      (funcall (constructor source) source))))
+             (setf (slot-value source 'initial-suggestions)
+                   (ensure-suggestions-list source (initial-suggestions source)))
+             (setf (slot-value source 'suggestions) (initial-suggestions source)))
+        (unless signaled-p
+          (setf signaled-p t)
+          (lparallel.queue:push-queue t wait-channel))))
     (lparallel.queue:pop-queue wait-channel))
   (setf (actions-on-current-suggestion source)
         (uiop:ensure-list (or (actions-on-current-suggestion source)

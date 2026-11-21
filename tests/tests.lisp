@@ -640,3 +640,24 @@
         (assert-string= "bar"
                         (current-suggestion-value))
         (prompter:all-ready-p prompter)))))
+
+(define-test constructor-error-does-not-deadlock ()
+  (with-report-dangling-threads
+    (let ((prompter (prompter:make
+                     :sources (list
+                               (make-instance 'prompter:source
+                                              :name "Broken fn constructor"
+                                              :constructor (lambda (source)
+                                                             (declare (ignore source))
+                                                             (error "Constructor failed.")))
+                               (make-instance 'prompter:source
+                                              :name "Broken suggestion-maker"
+                                              :constructor '("bad")
+                                              :suggestion-maker (lambda (value &optional source input)
+                                                                  (declare (ignore value source input))
+                                                                  (error "Maker failed.")))
+                               (make-instance 'prompter:source
+                                              :name "Healthy source"
+                                              :constructor '("ok"))))))
+      (assert-true (prompter:all-ready-p prompter))
+      (assert-string= "ok" (prompter:value (prompter:%current-suggestion prompter))))))
