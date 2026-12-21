@@ -661,3 +661,93 @@
                                               :constructor '("ok"))))))
       (assert-true (prompter:all-ready-p prompter))
       (assert-string= "ok" (prompter:value (prompter:%current-suggestion prompter))))))
+
+(define-test superseded-update-runs-to-completion ()
+  ;; A new input supersedes the running update rather than terminate its
+  ;; thread, which could leave a C library lock held.  The superseded update
+  ;; finishes, sees that it was superseded, and its result is dropped.
+  (with-report-dangling-threads
+    (let* ((lock (bt:make-lock))
+           (finished '())
+           (superseded '())
+           (source (make-instance
+                    'prompter:source
+                    :name "Test source"
+                    :constructor '("first" "second")
+                    :filter-postprocessor
+                    (lambda (suggestions source input)
+                      (declare (ignore source))
+                      (when (string= input "first")
+                        (sleep 0.3))
+                      (bt:with-lock-held (lock)
+                        (push input finished)
+                        (when (prompter:update-superseded-p)
+                          (push input superseded)))
+                      (if (string= input "first")
+                          (list "stale")
+                          suggestions))))
+           (prompter (prompter:make :sources source)))
+      (setf (prompter:input prompter) "first")
+      (sleep 0.05)
+      (setf (prompter:input prompter) "second")
+      (assert-true (prompter:all-ready-p prompter))
+      (sleep 0.5)
+      (assert-true (member "first" finished :test #'string=))
+      (assert-equal '("first") superseded)
+      ;; The suggestions are those of the current input, not "stale".
+      (assert-equal '("second") (source1-suggestions prompter)))))
+
+(define-test destroy-supersedes-update ()
+  (with-report-dangling-threads
+    (let* ((started (lparallel.queue:make-queue))
+           (superseded-p nil)
+           (source (make-instance
+                    'prompter:source
+                    :name "Test source"
+                    :constructor '("a")
+                    :filter-postprocessor
+                    (lambda (suggestions source input)
+                      (declare (ignore source))
+                      (unless (str:empty? input)
+                        (lparallel.queue:push-queue t started)
+                        (sleep 0.3)
+                        (setf superseded-p (prompter:update-superseded-p)))
+                      suggestions)))
+           (prompter (prompter:make :sources source)))
+      (setf (prompter:input prompter) "a")
+      (lparallel.queue:pop-queue started)
+      (prompter:destroy prompter)
+      (sleep 0.5)
+      (assert-true superseded-p))))
+
+(define-test update-superseded-p-outside-updates ()
+  (assert-false (prompter:update-superseded-p)))
+
+(defun seconds-since (start)
+  (/ (- (get-internal-real-time) start) internal-time-units-per-second))
+
+(defun slow-source ()
+  "A source whose constructor takes a second, holding the initial suggestions lock."
+  (make-instance 'prompter:source
+                 :name "Slow source"
+                 :constructor (lambda (source)
+                                (declare (ignore source))
+                                (sleep 1)
+                                '("a"))))
+
+(define-test update-does-not-wait-for-constructor ()
+  ;; `prompter:make' updates its sources; the update must not wait on the
+  ;; caller's thread for a constructor to finish.
+  (with-report-dangling-threads
+    (let* ((start (get-internal-real-time))
+           (prompter (prompter:make :sources (slow-source))))
+      (assert-true (< (seconds-since start) 0.5))
+      (assert-true (prompter:all-ready-p prompter))
+      (assert-equal '("a") (source1-suggestions prompter)))))
+
+(define-test destroy-does-not-wait-for-constructor ()
+  (with-report-dangling-threads
+    (let ((source (slow-source))
+          (start (get-internal-real-time)))
+      (prompter:destroy source)
+      (assert-true (< (seconds-since start) 0.5)))))

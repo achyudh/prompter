@@ -93,6 +93,34 @@ gain new `attributes' when `refresh' is called.")
     :documentation "Bumped when `refresh' changes suggestion attributes.
 A filter started against an older generation does not write `suggestions'.")
 
+   (update-count
+    0
+    :type integer
+    :export nil
+    :initarg nil
+    :documentation "Bumped by each `update' and by `destroy'.
+An update whose count is no longer current is superseded: it stops at its next
+check, and neither writes `suggestions' nor reports the source ready.  See
+`update-superseded-p'.")
+
+   (update-count-lock
+    (bt:make-lock "prompter source update count")
+    :type bt:lock
+    :export nil
+    :initarg nil
+    :documentation "Protects `update-count', `destroyed-p', `ready-channel' and `ready-p'
+across `update', the end of an update and `destroy'.  Unlike
+`initial-suggestions-lock', it is never held while user code runs, such as a
+`constructor', so neither `update' nor `destroy' waits for one.")
+
+   (destroyed-p
+    nil
+    :type boolean
+    :export nil
+    :initarg nil
+    :documentation "Whether `destroy' ran on the source.
+Attribute threads stop computing once it is set.")
+
    (suggestions
     '()
     :reader suggestions
@@ -243,8 +271,8 @@ If update calculation is aborted, nil is sent instead.")
     :export nil
     :initarg nil
     :documentation "Thread where the `filter-preprocessor', `filter' and
-`filter-postprocessor' are run.  We store it in a slot so that we can terminate
-it.")
+`filter-postprocessor' of the latest `update' run.  It is never terminated: see
+`update-superseded-p'.")
 
    (attribute-thread
     nil
@@ -721,7 +749,8 @@ Asynchronous attributes have a string-returning function as a value."
     (sera:nlet lp ((sugg-attr-pair (lparallel.queue:pop-queue (attribute-channel source))))
       (destructuring-bind (sugg attr) sugg-attr-pair
         ;; Recheck type here to protect against race conditions.
-        (when (functionp (attribute-value attr))
+        (when (and (functionp (attribute-value attr))
+                   (not (destroyed-p source)))
           (setf (alex:assoc-value (attributes sugg) (attribute-key attr))
                 (list
                  (handler-case (funcall (attribute-value attr) (value sugg))
@@ -773,12 +802,30 @@ If SIZE is NIL, capacity is infinite.
                      (slot-value object slot)))
              (mopu:slot-names class-sym))))))
 
+(defvar *update* nil
+  "The update the current thread runs, as (SOURCE . COUNT), or NIL outside of one.")
+
+(export-always 'update-superseded-p)
+(defun update-superseded-p (&optional (update *update*))
+  "Return non-nil when the update running in this thread was superseded.
+A new `update' or `destroy' supersedes a running update instead of terminating
+its thread: terminating a thread inside foreign code can leave a lock held, such
+as the C library's memory allocator lock, which then deadlocks the process.
+
+A superseded update stops at its next check, and its result is dropped.  A
+`filter-preprocessor', `filter' or `filter-postprocessor' that waits or computes
+for long, or has side effects, can call this to stop early.  Outside of an
+update thread, return NIL."
+  (and update
+       (/= (cdr update) (update-count (car update)))))
+
 (defgeneric destroy (source)
   (:method ((source source))
-    ;; Ignore errors in case thread is already terminated.
-    ;; REVIEW: Is there a cleaner way to do this?
-    (ignore-errors (bt:destroy-thread (update-thread source)))
-    (ignore-errors (bt:destroy-thread (attribute-thread source))))
+    ;; Threads are not terminated: the running update, if any, stops at its
+    ;; next check, and attribute threads stop once `destroyed-p' is set.
+    (bt:with-lock-held ((update-count-lock source))
+      (incf (update-count source))
+      (setf (destroyed-p source) t)))
   (:documentation "Clean up the source.
 SOURCE should not be used once this has been run."))
 
@@ -792,20 +839,30 @@ The next filter then sees fields that were filled in after the source was built.
       (setf (match-data suggestion) nil))))
 
 (defun suggestions-current-p (source generation)
-  "Return T when GENERATION is still SOURCE's `suggestion-generation'.
+  "Return T when GENERATION is still SOURCE's `suggestion-generation', and the
+update running in this thread, if any, is not superseded.
 A null GENERATION always matches."
-  (or (null generation)
-      (bt:with-lock-held ((initial-suggestions-lock source))
-        (= generation (suggestion-generation source)))))
+  (and (not (update-superseded-p))
+       (or (null generation)
+           (bt:with-lock-held ((initial-suggestions-lock source))
+             (= generation (suggestion-generation source))))))
 
 (defun set-suggestions-if-current (source generation new)
-  "Set SOURCE's `suggestions' to NEW when GENERATION is still current.
+  "Set SOURCE's `suggestions' to NEW when GENERATION is still current, and the
+update running in this thread, if any, is not superseded.
 Return T when the write happens."
   (bt:with-lock-held ((initial-suggestions-lock source))
-    (when (or (null generation)
-              (= generation (suggestion-generation source)))
+    (when (and (not (update-superseded-p))
+               (or (null generation)
+                   (= generation (suggestion-generation source))))
       (setf (slot-value source 'suggestions) new)
       t)))
+
+(defun finish-update (source count)
+  "Report SOURCE ready if update COUNT is still current; return whether it was."
+  (bt:with-lock-held ((update-count-lock source))
+    (when (= count (update-count source))
+      (setf (ready-p source) t))))
 
 (defun filter-source (source input initial-suggestions-copy &key (notify-p t) generation)
   "Narrow SOURCE to INPUT using INITIAL-SUGGESTIONS-COPY.
@@ -865,8 +922,8 @@ When GENERATION no longer matches, leave `suggestions' alone."
 (defgeneric update (source input new-ready-channel)
   (:method ((source source) input new-ready-channel)
     "Update SOURCE to narrow down the list of `suggestion's according to INPUT.
-If a previous `suggestion' computation was not finished, it is forcefully
-terminated.
+If a previous `suggestion' computation was not finished, it is superseded: it
+stops at its next check, and its result is dropped.  See `update-superseded-p'.
 
 - First the `filter-preprocessor' is run over a copy of `initial-suggestions'.
 - The resulting suggestions are passed one by one to `filter'.
@@ -880,38 +937,42 @@ terminated.
 The reason we filter in 3 stages is to allow both for asynchronous and
 synchronous filtering.  The benefit of asynchronous filtering is that it sends
 feedback to the user while the list of suggestions is being computed."
-    (when (and (update-thread source)
-               ;; This is prone to a race condition, but worst case we destroy an
-               ;; already terminated thread.
-               (bt:thread-alive-p (update-thread source)))
-      ;; Note that we may be writing multiple times to this channel, but that's
-      ;; OK, only the first value is read, so worst case the caller sees that the
-      ;; source is terminated even though it just finished updating.
-      ;; TODO: Destroying threads breaks ECL.  Use conditions instead to terminate
-      ;; threads properly.
-      (lparallel.queue:push-queue nil (ready-channel source))
-      (destroy source))
-    (setf (ready-channel source) new-ready-channel)
-    (setf (update-thread source)
-          (run-thread "Prompter update thread"
-            (unwind-protect
-                 (let ((generation nil)
-                       (copy nil))
-                   (setf (ready-p source) nil)
-                   ;; Copy under the lock, then filter without holding it. Page
-                   ;; scripts and `destroy-thread' must not run while it is held.
-                   ;; `suggestion-generation' drops this result if `refresh'
-                   ;; changed the attributes in the meantime.
-                   (bt:with-lock-held ((initial-suggestions-lock source))
-                     (setf generation (suggestion-generation source)
-                           copy (mapcar #'copy-object (initial-suggestions source))))
-                   (filter-source source input copy :generation generation))
-              (setf (ready-p source) t)
-              (dolist (callback (ready-callbacks source))
-                (with-protect ("Error in source ready callback: ~a" :condition)
-                  (funcall callback source)))
-              ;; Signal this source is done:
-              (lparallel.queue:push-queue source new-ready-channel)))))
+    (let ((count nil)
+          (old-channel nil))
+      ;; Supersede the running update, if any, rather than terminate its thread.
+      (bt:with-lock-held ((update-count-lock source))
+        (setf count (incf (update-count source))
+              old-channel (ready-channel source)
+              (ready-channel source) new-ready-channel
+              (ready-p source) nil))
+      (when old-channel
+        ;; Wake whoever waits on the superseded update, which reports nothing.
+        ;; Whether its thread still runs cannot tell: it may finish between
+        ;; the count above and a check here.  We may write to this channel more
+        ;; than once, but only the first value is read.
+        (lparallel.queue:push-queue nil old-channel))
+      (setf (update-thread source)
+            (run-thread "Prompter update thread"
+              (let ((*update* (cons source count)))
+                (unwind-protect
+                     (let ((generation nil)
+                           (copy nil))
+                       ;; Copy under the lock, then filter without holding it.
+                       ;; Page scripts must not run while it is held.
+                       ;; `suggestion-generation' drops this result if `refresh'
+                       ;; changed the attributes in the meantime.
+                       (bt:with-lock-held ((initial-suggestions-lock source))
+                         (setf generation (suggestion-generation source)
+                               copy (mapcar #'copy-object (initial-suggestions source))))
+                       (filter-source source input copy :generation generation))
+                  ;; A superseded update reports nothing: the update that
+                  ;; superseded it does.
+                  (when (finish-update source count)
+                    (dolist (callback (ready-callbacks source))
+                      (with-protect ("Error in source ready callback: ~a" :condition)
+                        (funcall callback source)))
+                    ;; Signal this source is done:
+                    (lparallel.queue:push-queue source new-ready-channel))))))))
   (:documentation "Update SOURCE for INPUT and report completion on NEW-READY-CHANNEL.
 See the method on `source'."))
 
